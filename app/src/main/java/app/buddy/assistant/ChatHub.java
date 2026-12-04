@@ -17,6 +17,9 @@ final class ChatHub {
         void onChatsChanged();
 
         void onMessage(Sessions.Session ses, Sessions.Msg msg);
+
+        default void onDelta(Sessions.Session ses, String text) {
+        }
     }
 
     private static final long NO_RESPONSE_MS = 30000;
@@ -1904,8 +1907,22 @@ final class ChatHub {
         if (ses == null) return; // unknown chat (deleted, or started outside Buddy)
         ses.lastEventAt = SystemClock.elapsedRealtime();
         String type = ev.optString("type");
-        if (!ses.running && (("system".equals(type) && !"model".equals(ev.optString("subtype"))) || "assistant".equals(type))) startRun(ses);
+        if (!ses.running && (("system".equals(type) && !"model".equals(ev.optString("subtype"))) || "assistant".equals(type) || "buddy_delta".equals(type))) startRun(ses);
         switch (type) {
+            case "buddy_delta": {
+                int step = ev.optInt("step", 0);
+                String delta = ev.optString("delta", "");
+                if (!delta.isEmpty()) {
+                    if (step != ses.streamingStep) {
+                        ses.streaming = "";
+                        ses.streamingStep = step;
+                    }
+                    ses.streaming += delta;
+                    String shown = ses.streaming.replace(QUIET, "");
+                    if (!shown.isEmpty()) notifyDelta(ses, shown);
+                }
+                return;
+            }
             case "system":
                 if ("model".equals(ev.optString("subtype"))) { // Codex, after its turn (see buddy-run)
                     String m = ev.optString("model", "");
@@ -1934,6 +1951,7 @@ final class ChatHub {
                 }
                 break;
             case "assistant": {
+                clearStreaming(ses);
                 JSONObject msg = ev.optJSONObject("message");
                 JSONObject u = msg == null ? null : msg.optJSONObject("usage");
                 // Claude Code: what this request sent and got is how full the context is now (not a subagent's)
@@ -2050,6 +2068,7 @@ final class ChatHub {
                 break;
             }
             case "buddy_error": {
+                clearStreaming(ses);
                 // the helper's own word on a run whose agent said nothing: not after the run said why itself
                 if (ev.optBoolean("quiet") && ses.outcome != null) break;
                 if (ses.outcome == null) ses.outcome = "failed";
@@ -2059,6 +2078,7 @@ final class ChatHub {
                 break;
             }
             case "buddy_stopped":
+                clearStreaming(ses);
                 ses.outcome = "stopped";
                 add(ses, Bubble.Kind.STEP, app.getString(R.string.hub_stopped));
                 break;
@@ -2076,6 +2096,7 @@ final class ChatHub {
                 add(ses, Bubble.Kind.STEP, ev.optString("text"));
                 break;
             case "buddy_done":
+                clearStreaming(ses);
                 if (ses.running) {
                     ses.running = false;
                     ses.status = "";
@@ -2337,6 +2358,7 @@ final class ChatHub {
         ses.outcome = null;
         ses.gotText = false;
         ses.lastReply = "";
+        clearStreaming(ses);
         ses.lastEventAt = SystemClock.elapsedRealtime();
         ses.runId++;
         ses.autoRun = ses.autoHold = false; // (set by Auto's own sends, after this)
@@ -2444,6 +2466,17 @@ final class ChatHub {
             Voice.speak(app, text);
         Sessions.Msg m = ses.messages.get(ses.messages.size() - 1);
         for (Listener l : new ArrayList<>(listeners)) l.onMessage(ses, m);
+    }
+
+    private void notifyDelta(Sessions.Session ses, String text) {
+        for (Listener l : new ArrayList<>(listeners)) l.onDelta(ses, text);
+    }
+
+    private void clearStreaming(Sessions.Session ses) {
+        if (ses.streaming.isEmpty() && ses.streamingStep == -1) return;
+        ses.streaming = "";
+        ses.streamingStep = -1;
+        notifyDelta(ses, "");
     }
 
     /** Files a chat's agent saved to Downloads (save_to_downloads), as attachments: its next reply shows them. */

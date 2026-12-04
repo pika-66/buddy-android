@@ -20,7 +20,7 @@
 #   buddy-run <token> transcript <claude|codex> <file>   last messages of a session (buddy_transcript)
 #   buddy-run <token> adopt <session> <claude|codex> <agent-session-id>  continue that session as a Buddy chat
 # Every event sent to the bubble carries "buddy_session" so the app can route it.
-HELPER_VERSION=47
+HELPER_VERSION=48
 set -u
 export PATH=$HOME/.local/bin:$HOME/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The claude launcher sets BUN_OPTIONS with a path relative to its folder; never inherit a stale one.
@@ -1132,13 +1132,30 @@ agy_name() {
 }
 
 # Translate agy's stream-json events (init, step_update, result) into the Claude Code stream format.
-# A step's text arrives in pieces (text_delta) and is shown once the step is done; a tool step shows once.
+# A step's text arrives in pieces (text_delta): live deltas are flushed to the app as buddy_delta
+# (throttled ~80ms) for real-time streaming, and the final assistant message is sent once the step is done.
 # agy ends its turn when a permission is refused (no one to ask), often without a word. Then, unless this is the
 # last try ($1 = last), the result isn't shown and $S/agy-denied says what was refused, for one nudge.
 stream_agy() {
-  local line typ idx state ev t denied="" said=""
+  local line typ idx state ev t delta denied="" said=""
+  local delta_buf="" delta_step=-1 last_flush_ms=0 now_ms=0
   declare -A text=() shown=()
   rm -f "$S/agy-denied"
+  agy_now_ms() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+      local raw=${EPOCHREALTIME/./}
+      printf '%s' "${raw:0:13}"
+    else
+      printf '0'
+    fi
+  }
+  flush_agy_delta() {
+    [ -n "$delta_buf" ] || return 0
+    jq -cn --arg d "$delta_buf" --argjson step "$delta_step" --arg s "$SID" \
+      '{type:"buddy_delta", step:$step, delta:$d, buddy_session:$s}' | post
+    delta_buf=""
+    last_flush_ms=$(agy_now_ms)
+  }
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     [ "$line" = "$AGENT_END" ] && break
@@ -1154,9 +1171,23 @@ stream_agy() {
         case "$(printf '%s' "$line" | jq -r '.step_update.step_type // empty' 2>/dev/null)" in
           user_input) ;;
           agent_response)
-            text[$idx]+=$(printf '%s' "$line" | jq -j '.step_update.text_delta // ""' 2>/dev/null; printf x)
-            text[$idx]=${text[$idx]%x}
+            delta=$(printf '%s' "$line" | jq -j '.step_update.text_delta // ""' 2>/dev/null; printf x)
+            delta=${delta%x}
+            text[$idx]+=$delta
+            if [ -n "$delta" ] && [ "$state" != DONE ] && { [ -z "${BUDDY_TEST_STREAM:-}" ] || [ -n "${BUDDY_TEST_DELTA:-}" ]; }; then
+              if [ "$delta_step" != "$idx" ]; then
+                flush_agy_delta
+                delta_step=$idx
+                last_flush_ms=0
+              fi
+              delta_buf+=$delta
+              now_ms=$(agy_now_ms)
+              if [ "$last_flush_ms" -eq 0 ] || [ "$now_ms" -eq 0 ] || [ $((now_ms - last_flush_ms)) -ge 80 ]; then
+                flush_agy_delta
+              fi
+            fi
             if [ "$state" = DONE ] && [ -z "${shown[$idx]:-}" ]; then
+              delta_buf=""
               shown[$idx]=1
               t=$(printf '%s' "${text[$idx]}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
               [ -n "$t" ] && said=1
@@ -1164,6 +1195,7 @@ stream_agy() {
                 '{type:"assistant", message:{content:[{type:"text", text:$t}]}, buddy_session:$s}' | post
             fi ;;
           *)
+            delta_buf=""
             # a tool step (step_type "tool"): its tool_info has the name and parameters; a phone tool comes as
             # call_mcp_tool with {ServerName, ToolName, Arguments}. Before agy first uses an MCP tool it reads the
             # tool's description file from its own folder (…/antigravity-cli/mcp/<server>/<tool>.json), and it reads a

@@ -551,6 +551,7 @@ public class ChatActivity extends Screen implements ChatHub.Listener, Browser.Li
         log = null;
         round = null;
         hint = null;
+        liveReply = null;
         if (ses.messages.isEmpty()) {
             hint = text(this, hintText(), 14, MUTED);
             hint.setGravity(Gravity.CENTER);
@@ -607,6 +608,7 @@ public class ChatActivity extends Screen implements ChatHub.Listener, Browser.Li
             if (m == found && messages.getChildCount() > 0) foundView = messages.getChildAt(messages.getChildCount() - 1);
         }
         if (log != null && !ses.running) log.finish();
+        if (ses.running && !ses.streaming.isEmpty()) showLiveReply(ses.streaming);
         lastShown = lastMsg();
     }
 
@@ -826,6 +828,7 @@ public class ChatActivity extends Screen implements ChatHub.Listener, Browser.Li
     @Override
     public void onMessage(Sessions.Session s, Sessions.Msg msg) {
         if (s == ses) {
+            clearLiveReply();
             if (ses.messages.size() == 1) { // drop the empty-chat hint
                 messages.removeAllViews();
                 hint = null;
@@ -836,6 +839,48 @@ public class ChatActivity extends Screen implements ChatHub.Listener, Browser.Li
             // only when the user is at the end: reading earlier messages, a running chat pulled them down (issue #73)
             if (follow) scrollToEnd();
         }
+    }
+
+    private TextView liveReply;
+
+    @Override
+    public void onDelta(Sessions.Session s, String text) {
+        if (s != ses) return;
+        if (text == null || text.isEmpty()) {
+            clearLiveReply();
+            return;
+        }
+        boolean follow = following;
+        showLiveReply(text);
+        if (follow) scrollToEnd();
+    }
+
+    private void showLiveReply(String text) {
+        if (hint != null) {
+            messages.removeView(hint);
+            hint = null;
+        }
+        if (log != null) {
+            log.finish();
+            log = null;
+        }
+        if (liveReply == null) {
+            TextView tv = text(this, text, 15, TEXT);
+            tv.setLineSpacing(0, 1.25f);
+            tv.setPaddingRelative(dp(this, 4), dp(this, 2), dp(this, 4), dp(this, 2));
+            LinearLayout.LayoutParams lp = full();
+            lp.topMargin = dp(this, 12);
+            messages.addView(tv, lp);
+            liveReply = tv;
+        } else {
+            liveReply.setText(text);
+        }
+    }
+
+    private void clearLiveReply() {
+        if (liveReply == null) return;
+        messages.removeView(liveReply);
+        liveReply = null;
     }
 
     /** At (about) the end of the chat, where new messages show: set as the user scrolls (issue #73). */
